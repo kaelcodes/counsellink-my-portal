@@ -79,7 +79,7 @@
         <table class="appt-table">
           <thead>
             <tr>
-              <th class="col-id">ID</th>
+              
               <th class="col-date">Date</th>
               <th class="col-time">Time</th>
               <th class="col-type">Type</th>
@@ -91,14 +91,13 @@
           </thead>
           <tbody>
             <tr *ngFor="let a of items" [ngClass]="'row-' + statusClass(a)">
-              <td class="col-id" data-label="ID">{{ a.id }}</td>
               <td class="col-date" data-label="Date">{{ a.date | date:'MMM d, y' }}</td>
               <td class="col-time" data-label="Time">{{ time(a) }}</td>
               <td class="col-type" data-label="Type">
-                <span class="type-badge">{{ isFollowUp(a) ? 'Follow Up' : (a.counselingTypeName || '—') }}</span>
+                <span class="type-badge" [ngClass]="appointmentTypeClass(a)">{{ isFollowUp(a) ? 'Follow Up' : (a.counselingTypeName || '—') }}</span>
               </td>
               <td class="col-concern" data-label="Concern">{{ a.concernTypeName || '—' }}</td>
-              <td class="col-notes" data-label="Reason">{{ a.notes || '—' }}</td>
+              <td class="col-notes" data-label="Reason">{{ shortDescription(a.notes) }}</td>
               <td class="col-status" data-label="Status">
                 <span class="badge" [ngClass]="statusClass(a)">{{ displayStatus(a) }}</span>
               </td>
@@ -108,7 +107,7 @@
                   <ng-container *ngIf="!isFollowUp(a) && counselorV2Pending(a)">
                     <button mat-stroked-button type="button" class="btn-outline btn-sm btn-icon"
                       [disabled]="actionLoading" matTooltip="Accept counselor's proposed schedule"
-                      (click)="acceptReschedule(a)"><mat-icon>check</mat-icon></button>
+                      (click)="openAcceptance(a, acceptanceDialog, true)"><mat-icon>check</mat-icon></button>
                     <button mat-stroked-button type="button" class="btn-outline btn-sm btn-icon"
                       [disabled]="actionLoading" matTooltip="Propose another schedule"
                       (click)="openReschedule(a, formDialog)"><mat-icon>repeat</mat-icon></button>
@@ -136,7 +135,7 @@
                     <ng-container *ngIf="isCounselorInitiated(a)">
                       <button mat-stroked-button type="button" class="btn-outline btn-sm btn-icon"
                         [disabled]="actionLoading" matTooltip="Accept counselor-initiated appointment"
-                        (click)="confirmCounselorInitiated(a)"><mat-icon>check</mat-icon></button>
+                        (click)="openAcceptance(a, acceptanceDialog, false)"><mat-icon>check</mat-icon></button>
                     </ng-container>
                     <!-- Student-initiated: student can withdraw the pending request. -->
                     <ng-container *ngIf="!isCounselorInitiated(a)">
@@ -165,17 +164,16 @@
       <div class="table-wrap" *ngIf="activeTab === 'followUp' && !loading && !error && items.length">
         <table class="appt-table follow-up-table">
           <thead><tr>
-            <th class="col-id">ID</th><th class="col-date">Date</th><th class="col-time">Time</th>
+            <th class="col-date">Date</th><th class="col-time">Time</th>
             <th class="col-concern">Concern</th><th class="col-notes">Action Required</th>
             <th class="col-status">Status</th><th class="col-actions">Actions</th>
           </tr></thead>
           <tbody>
             <tr *ngFor="let a of items" [ngClass]="'row-' + statusClass(a)">
-              <td class="col-id" data-label="ID">{{ a.id }}</td>
               <td class="col-date" data-label="Date">{{ a.date | date:'MMM d, y' }}</td>
               <td class="col-time" data-label="Time">{{ time(a) }}</td>
               <td class="col-concern" data-label="Concern">{{ a.concernTypeName || '—' }}</td>
-              <td class="col-notes" data-label="Action Required">{{ a.notes || '—' }}</td>
+              <td class="col-notes" data-label="Action Required">{{ shortDescription(a.notes) }}</td>
               <td class="col-status" data-label="Status"><span class="badge" [ngClass]="statusClass(a)">{{ displayStatus(a) }}</span></td>
               <td class="col-actions" data-label="Actions">
                 <div class="row-actions">
@@ -271,7 +269,7 @@
 
   <!-- Normal booking mode: Book + Save as Draft -->
   <mat-dialog-actions class="dlg-actions" *ngIf="!isDraftMode && mode === 'book'">
-    <button mat-button type="button" (click)="closeForm()" [disabled]="saving || draftSaving" matTooltip="Close without saving">Cancel</button>
+    <button mat-button type="button" (click)="cancelForm()" [disabled]="saving || draftSaving" matTooltip="Close without saving">Cancel</button>
     <button mat-stroked-button type="button" class="btn-outline" (click)="saveDraft(formDialog)"
       [disabled]="saving || draftSaving" matTooltip="Save appointment as a draft">
       {{ draftSaving ? 'Saving...' : 'Save as Draft' }}
@@ -283,7 +281,7 @@
 
   <!-- Edit appointment: retain time-slot selection and submit the concern changes together. -->
   <mat-dialog-actions class="dlg-actions" *ngIf="!isDraftMode && mode === 'reschedule'">
-    <button mat-button type="button" (click)="closeForm()" [disabled]="saving" matTooltip="Close without saving">Cancel</button>
+    <button mat-button type="button" (click)="cancelForm()" [disabled]="saving" matTooltip="Close without saving">Cancel</button>
     <button mat-raised-button type="button" class="btn-primary" (click)="submit()" [disabled]="!canSubmit" matTooltip="Submit appointment changes">
       <ng-container *ngIf="editingConcernDetails"><mat-icon>check</mat-icon> {{ saving ? 'Submitting...' : 'Submit Changes' }}</ng-container>
       <ng-container *ngIf="!editingConcernDetails">{{ saving ? 'Submitting...' : (isFollowUp(target) ? 'Request Reschedule' : 'Reschedule') }}</ng-container>
@@ -308,13 +306,16 @@
 <ng-template #draftsListDialog>
   <h2 mat-dialog-title>Saved Drafts ({{ drafts.length }})</h2>
   <mat-dialog-content class="drafts-dialog-content">
-    <p class="drafts-dialog-intro">Select a draft to view its details or edit it before submitting.</p>
-    <div class="table-wrap" *ngIf="drafts.length">
+    <p class="drafts-dialog-intro" *ngIf="drafts.length">Select a draft to view its details or edit it before submitting.</p>
+    <div class="table-wrap">
       <table class="appt-table drafts-table">
         <thead><tr>
           <th>Concern</th><th>Preferred Date</th><th>Time</th><th>Status</th><th>Actions</th>
         </tr></thead>
         <tbody>
+          <tr *ngIf="!drafts.length" class="drafts-empty-row">
+            <td colspan="5">You have no saved drafts yet.</td>
+          </tr>
           <tr *ngFor="let d of drafts">
             <td data-label="Concern">{{ d.concernTypeName || '—' }}</td>
             <td data-label="Preferred Date">{{ d.date ? (d.date | date:'MMM d, y') : 'Not selected' }}</td>
@@ -359,12 +360,52 @@
 
 <!-- Cancel confirmation dialog -->
 <ng-template #confirmDialog>
-  <h2 mat-dialog-title>Cancel appointment</h2>
-  <mat-dialog-content>
-    <p>Cancel this appointment? It cannot be undone.</p>
+  <h2 mat-dialog-title class="acceptance-title">Are you sure you want to cancel this appointment?</h2>
+  <mat-dialog-content class="dlg-body acceptance-content">
+    <p>This will cancel your appointment. This action cannot be undone.</p>
+    <dl class="acceptance-schedule" *ngIf="confirmTarget">
+      <div><dt>Appointment Date</dt><dd>{{ confirmTarget.date | date:'EEEE, MMMM d, y' }}</dd></div>
+      <div><dt>Appointment Time</dt><dd>{{ time(confirmTarget) }}</dd></div>
+      <div><dt>Counselor</dt><dd>{{ confirmTarget.counselorName || '—' }}</dd></div>
+    </dl>
   </mat-dialog-content>
   <mat-dialog-actions class="dlg-actions">
-    <button mat-button type="button" (click)="closeForm()" [disabled]="saving" matTooltip="Keep appointment">No</button>
-    <button mat-raised-button type="button" class="btn-primary" (click)="confirmDelete()" [disabled]="saving" matTooltip="Confirm cancellation">Yes</button>
+    <button mat-stroked-button type="button" class="btn-cancel" (click)="closeForm()" [disabled]="saving" matTooltip="Cancel">Cancel</button>
+    <button mat-raised-button type="button" class="btn-primary" (click)="confirmDelete()" [disabled]="saving" matTooltip="Yes">Yes</button>
+  </mat-dialog-actions>
+</ng-template>
+
+<!-- Appointment acceptance: review the full reason and the schedule before sending a response. -->
+<ng-template #acceptanceDialog let-details>
+  <h2 mat-dialog-title class="acceptance-title">Are you sure you want to accept this appointment?</h2>
+  <mat-dialog-content class="dlg-body acceptance-content">
+    <p class="who">Please review the appointment details before accepting.</p>
+    <dl class="acceptance-schedule">
+      <div><dt>{{ details.reschedule ? 'Proposed Date' : 'Appointment Date' }}</dt>
+        <dd>{{ details.date ? (details.date | date:'EEEE, MMMM d, y') : 'Not available' }}</dd></div>
+      <div><dt>{{ details.reschedule ? 'Proposed Time' : 'Appointment Time' }}</dt><dd>{{ details.time }}</dd></div>
+    </dl>
+    <h3 class="acceptance-reason-label">Reason / Description</h3>
+    <div class="acceptance-reason" tabindex="0">{{ details.notes || '—' }}</div>
+  </mat-dialog-content>
+  <mat-dialog-actions class="dlg-actions">
+    <button mat-stroked-button type="button" class="btn-cancel" [mat-dialog-close]="false">Cancel</button>
+    <button mat-raised-button type="button" class="btn-primary" [mat-dialog-close]="true">Accept Appointment</button>
+  </mat-dialog-actions>
+</ng-template>
+
+<!-- Expired counselor-initiated appointment: reuse the acceptance card styling. -->
+<ng-template #expiredAppointmentDialog let-details>
+  <h2 mat-dialog-title class="acceptance-title">Appointment Time Has Passed</h2>
+  <mat-dialog-content class="dlg-body acceptance-content">
+    <p>The scheduled time for this appointment has already passed. You can no longer accept this appointment, but you may request a reschedule.</p>
+    <dl class="acceptance-schedule">
+      <div><dt>Scheduled date</dt><dd>{{ details.date ? (details.date | date:'MMMM d, y') : 'Not available' }}</dd></div>
+      <div><dt>Scheduled time</dt><dd>{{ details.time }}</dd></div>
+    </dl>
+  </mat-dialog-content>
+  <mat-dialog-actions class="dlg-actions">
+    <button mat-stroked-button type="button" class="btn-outline" [mat-dialog-close]="false">Cancel</button>
+    <button mat-raised-button type="button" class="btn-primary" [mat-dialog-close]="true">Reschedule</button>
   </mat-dialog-actions>
 </ng-template>

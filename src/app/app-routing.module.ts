@@ -1,5 +1,6 @@
 import { NgModule } from '@angular/core';
 import { Routes, RouterModule } from '@angular/router';
+import { AuthGuardGuard } from './auth-guard/auth-guard.guard';
 import { LoginComponent } from './login/login.component';
 import { MainComponent } from './main/main.component';
 import { HomeComponent } from './home/home.component';
@@ -8,7 +9,6 @@ import { PersonalDataComponent } from './pages/personal-data/personal-data.compo
 import { HsEnrollmentComponent } from './pages/hs-enrollment/hs-enrollment.component';
 import { SampleDataPageComponent } from './pages/sample-data-page/sample-data-page.component';
 import { AppointmentHistoryComponent } from './guidance/appointment-history/appointment-history.component';
-import { ApiIntegrationComponent } from './guidance/api-integration/api-integration.component';
 
 
 const routes: Routes = [
@@ -19,6 +19,8 @@ const routes: Routes = [
   {
     path: 'main',
     component: MainComponent,
+    canActivate: [AuthGuardGuard],
+    canActivateChild: [AuthGuardGuard],
     children: [
       { path: 'home', component: HomeComponent, outlet: 'div' },
       { path: 'personal-data-emp', component: PersonalDataEmpComponent, outlet: 'div' },
@@ -30,8 +32,7 @@ const routes: Routes = [
       // Appointment History is the primary appointment page; the old scheduler/history routes redirect to it.
       { path: 'guidance-appointments', component: AppointmentHistoryComponent, outlet: 'div' },
       { path: 'guidance-scheduler', redirectTo: 'guidance-appointments' },
-      { path: 'guidance-history', redirectTo: 'guidance-appointments' },
-      { path: 'guidance-api-integration', component: ApiIntegrationComponent, outlet: 'div' }
+      { path: 'guidance-history', redirectTo: 'guidance-appointments' }
     ]
   },
   {
