@@ -65,6 +65,7 @@ export class AppointmentDraftService {
   }
 
   private friendly(e: any): Error {
+    if (e && e.status === 401) { this.global.expireStudentSession(); return new Error('Your session has expired. Please log in again.'); }
     if (e instanceof Error && (e as any).status === undefined) { return e; }
     if (e && e.name === 'TimeoutError') { return new Error('Request timed out. Please try again.'); }
     if (e && e.status === 0) { return new Error('Cannot reach the server. Check your connection.'); }
@@ -156,14 +157,12 @@ export class AppointmentDraftService {
   }
 
   /**
-   * DELETE /api/appointments/{id}
-   * Reuses the shared appointments DELETE endpoint — same as deleting a regular appointment.
-   * studentId is kept as a parameter for caller consistency but is not sent in the URL;
-   * authorization is enforced by the Bearer token via GlobalService.option.
+   * DELETE /api/appointment-drafts/{id}?idNumber={studentId}
+   * Draft deletion is separate from ordinary appointment cancellation.
    */
   deleteDraft(id: string, studentId: string): Observable<void> {
     return this.http
-      .delete(this.url('appointments/' + id), this.opts())
+      .delete(this.url('appointment-drafts/' + id, { idNumber: studentId }), this.opts())
       .pipe(
         timeout(TIMEOUT_MS),
         map(() => undefined as void),

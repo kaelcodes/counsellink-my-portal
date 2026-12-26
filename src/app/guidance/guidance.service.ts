@@ -1,6 +1,7 @@
 import { Injectable } from '@angular/core';
-import { Observable, of, throwError } from 'rxjs';
-import { switchMap } from 'rxjs/operators';
+import { ReviewedSchedule, ProposalDecision } from './guidance.models';
+import { forkJoin, Observable, of, throwError } from 'rxjs';
+import { map, switchMap } from 'rxjs/operators';
 import { GlobalService } from '../global.service';
 import { CounselLinkApi } from './counsellink.api';
 import {
@@ -20,7 +21,6 @@ import {
 
 @Injectable({ providedIn: 'root' })
 export class GuidanceService {
-  private profileCache: StudentProfile = null;
 
   constructor(private global: GlobalService, private api: CounselLinkApi) { }
 
@@ -32,7 +32,6 @@ export class GuidanceService {
    * Falls back to a safe placeholder if studinfo is not yet loaded.
    */
   getStudentProfile(): Observable<StudentProfile> {
-    if (this.profileCache) { return of(this.profileCache); }
 
     const info = this.global.studinfo;
     const id = String(this.global.requestid() || '');
@@ -63,7 +62,6 @@ export class GuidanceService {
       enrollmentStatus: String(info.enrollmentStatus || ''),
       schoolYear: schoolYear
     };
-    this.profileCache = p;
     return of(p);
   }
 
@@ -88,40 +86,16 @@ export class GuidanceService {
 
   // ------------------------------------------------------------------ slots
 
-  /**
-   * REAL: GET /api/appointments?SearchEmployeeID=...&SearchStartDate=...&SearchEndDate=...
-   *       then derive taken slots client-side (no dedicated slots endpoint in Swagger).
-   *       Slot ownership: if the slot's studentId matches the authenticated student's idNumber,
-   *       it is marked 'Own'. Otherwise, it is marked 'Unavailable' (displayed as 'Booked').
-   *       NEVER expose another student's identifying information — only the slot status.
-   *
-   * BACKEND DEPENDENCY: Server-side ownership enforcement is required; frontend filtering alone
-   * is insufficient. The backend must enforce that students can only access their own appointments.
-   */
+  /** Exact schedule ranges from the API, with an optional own-appointment marker. */
   getSlots(counselorId: string, date: string): Observable<TimeSlot[]> {
-    const ownId = String(this.global.requestid() || '');
-    return new Observable(obs => {
-      this.api.getTakenSlotDetails(counselorId, date).subscribe(
-        taken => {
-          const slots: TimeSlot[] = this.daySlots().map(s => {
-            const match = taken.find(t => t.startTime === s.start);
-            let status: 'Available' | 'Unavailable' | 'Own' = 'Available';
-            if (match) {
-              // If the slot belongs to the authenticated student, mark as 'Own'
-              status = (ownId && match.studentId === ownId) ? 'Own' : 'Unavailable';
-            }
-            return {
-              startTime: s.start, endTime: s.end,
-              label: this.formatTime(s.start) + ' - ' + this.formatTime(s.end),
-              status: status
-            };
-          });
-          obs.next(slots);
-          obs.complete();
-        },
-        e => obs.error(e)
-      );
-    });
+    return forkJoin(this.api.getAvailability(counselorId, date), this.api.getOwnSlotDetails(counselorId, date)).pipe(
+      map(result => result[0].map(slot => {
+        const own = result[1].some(row => row.startTime === slot.startTime && row.endTime === slot.endTime);
+        const status: TimeSlot['status'] = slot.isAvailable ? 'Available' : (own ? 'Own' : 'Unavailable');
+        return { startTime: slot.startTime, endTime: slot.endTime,
+          label: this.formatTime(slot.startTime) + ' - ' + this.formatTime(slot.endTime), status };
+      }))
+    );
   }
 
   // ----------------------------------------------------------- appointments
@@ -193,43 +167,28 @@ export class GuidanceService {
     return this.api.updateConcernDetails(id, concernTypeId, concernDescription);
   }
 
-  /**
-   * Confirm an 'Approved' appointment.
-   * LIVE: calls PUT /api/appointments/{id}/student-confirm.
-   * After success, sends a student notification via POST /api/notifications.
-   * NOTE: Counselor notification is NOT supported by the current API schema (NotificationDto
-   * has only idNumber, not employeeID). This is documented as a backend dependency.
-   */
-  studentConfirm(id: number): Observable<Appointment> {
-    return new Observable(obs => {
-      this.getStudentProfile().subscribe(p => {
-        this.api.studentConfirm(p, id).subscribe(
-          a => {
-            // Send student notification. Counselor notification is not supported by the API schema.
-            const content = 'Your appointment on ' + a.date + ' at ' + a.startTime + ' has been confirmed by the student.';
-            this.api.sendStudentNotification(p, content).subscribe(
-              () => { obs.next(a); obs.complete(); },
-              () => {
-                // Notification failure is non-fatal: confirmation succeeded
-                console.warn('[GuidanceService] Student notification could not be sent after confirm.');
-                obs.next(a);
-                obs.complete();
-              }
-            );
-          },
-          e => obs.error(e)
-        );
-      }, e => obs.error(e));
-    });
+  studentConfirm(id: number, schedule: ReviewedSchedule): Observable<Appointment> {
+    const actor = this.currentDecisionActor();
+    if (!actor) { return this.missingDecisionActor(); }
+    return this.getStudentProfile().pipe(switchMap(p =>
+      p.idNumber === actor && this.currentDecisionActor() === actor
+        ? this.api.studentConfirm(p, id, schedule) : this.missingDecisionActor()
+    ));
   }
 
-  /**
-   * Confirm a counselor-initiated Pending appointment via PUT /api/appointments/{id}/confirm.
-   */
-  confirmCounselorInitiated(appointment: Appointment): Observable<Appointment> {
-    return this.getStudentProfile().pipe(
-      switchMap(p => this.api.counselorConfirm(p, appointment))
-    );
+  confirmCounselorInitiated(id: number, schedule: ReviewedSchedule): Observable<void> {
+    const actor = this.currentDecisionActor();
+    return actor ? this.api.acceptCounselorInitiated(id, actor, schedule) : this.missingDecisionActor();
+  }
+
+  private currentDecisionActor(): string {
+    const id = String(this.global.requestid() || '').trim();
+    return /^[A-Z0-9]{7}$/i.test(id) ? id : '';
+  }
+
+  private missingDecisionActor(): Observable<never> {
+    return throwError(Object.assign(new Error('A valid student session is required. Sign in and review the appointment again.'),
+      { requestNotSent: true }));
   }
 
   /** Active V2 proposal for this student's own appointment, or null if absent. */
@@ -239,20 +198,13 @@ export class GuidanceService {
     );
   }
 
-  /**
-   * Accept a counselor-proposed reschedule.
-   * LIVE: PUT /api/appointments/{id}/accept-reschedule → body: { idNumber }.
-   * A live failure is never silently replaced with mock success.
-   */
-  acceptReschedule(id: number): Observable<Appointment> {
-    return new Observable(obs => {
-      this.getStudentProfile().subscribe(p => {
-        this.api.acceptReschedule(p, id).subscribe(
-          a => { obs.next(a); obs.complete(); },
-          e => obs.error(e)
-        );
-      }, e => obs.error(e));
-    });
+  decideProposal(id: number, proposalId: number, decision: ProposalDecision): Observable<any> {
+    const actor = this.currentDecisionActor();
+    return actor ? this.api.decideProposal(id, actor, proposalId, decision) : this.missingDecisionActor();
+  }
+
+  proposalHistory(id: number | null): Observable<any[]> {
+    return this.api.proposalHistory(id, String(this.global.requestid() || ''));
   }
 
   /**
