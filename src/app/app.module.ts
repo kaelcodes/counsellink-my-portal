@@ -31,6 +31,7 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatCardModule } from '@angular/material/card';
 import { MatTabsModule } from '@angular/material/tabs';
+import { MatDividerModule } from '@angular/material/divider';
 import { AmazingTimePickerModule } from 'amazing-time-picker';
 import { StudentApiService } from './student-api.service';
 import { PasswordResetService } from './password-reset-service.service';
@@ -46,6 +47,9 @@ import { SampleDataPageComponent } from './pages/sample-data-page/sample-data-pa
 
 
 
+import { SportBorrowListComponent } from './sport-borrow-list/sport-borrow-list.component';
+import { SportBorrowedItemsComponent } from './sport-borrow-list/sport-borrowed-items/sport-borrowed-items.component';
+
 export function fetchBuildDetails(buildDetailsService: BuildDetailsHttpService) {
   return () => buildDetailsService.fetchBuildDetails();
 }
@@ -59,6 +63,8 @@ export function jwtOptionsFactory(GlobalService) {
 @NgModule({
   declarations: [
     AppComponent,
+    SportBorrowListComponent,
+    SportBorrowedItemsComponent,
     LoginComponent,
     MainComponent,
     HomeComponent,
@@ -80,6 +86,7 @@ export function jwtOptionsFactory(GlobalService) {
   ],
 
   entryComponents: [
+    SportBorrowedItemsComponent,
     AnnouncementComponent,
     WifiStatusComponent,
     AddressLookupComponent,
@@ -118,6 +125,7 @@ export function jwtOptionsFactory(GlobalService) {
     MatIconModule,
     MatCardModule,
     MatTabsModule,
+    MatDividerModule,
     GuidanceModule
   ],
   providers: [StudentApiService, GlobalService, DatePipe, PasswordResetService, BuildDetailsHttpService, AuthGuardGuard],

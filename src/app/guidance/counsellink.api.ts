@@ -6,7 +6,7 @@ import { environment } from '../../environments/environment';
 import { GlobalService } from '../global.service';
 import {
   Appointment, AppointmentStatus, BookingRequest, Counselor, CounselingType,
-  HistoryQuery, HistoryResult, OFFICE_HOURS, RescheduleRequest, SLOT_MINUTES, StudentProfile
+  HistoryQuery, HistoryResult, OFFICE_HOURS, RescheduleRequest, SLOT_MINUTES, StudentProfile, ReviewedSchedule, ProposalDecision
 } from './guidance.models';
 
 /*
@@ -329,7 +329,10 @@ export class CounselLinkApi {
   private toAppointment(row: any, lk: Lookups): Appointment {
     const id = +field(row, 'appointmentID');
     this.raw[id] = row;
-    const start = toHm(firstDefined(row, ['startTime', 'appointmentTime']));
+    const startValue = String(firstDefined(row, ['startTime', 'appointmentTime']) || '');
+    const endValue = String(field(row, 'endTime') || '');
+    const start = toHm(startValue);
+    const date = toYmd(field(row, 'appointmentDate'));
     const counselorId = String(field(row, 'employeeID') || '');
     const typeId = field(row, 'appointmentTypeID');
     const type = lk.types.filter(t => t.id === +typeId)[0];
@@ -347,9 +350,12 @@ export class CounselLinkApi {
       counselingTypeName: type ? type.name : String(field(row, 'appointmentTypeName') || ''),
       concernTypeId: String(field(row, 'concernTypeID') || ''),
       concernTypeName: String(field(row, 'concernType') || field(row, 'ConcernType') || ''),
-      date: toYmd(field(row, 'appointmentDate')),
+      date,
       startTime: start,
-      endTime: toHm(field(row, 'endTime')),
+      endTime: toHm(endValue),
+      reviewedSchedule: date && counselorId && /^\d{2}:\d{2}:\d{2}$/.test(startValue) &&
+        /^\d{2}:\d{2}:\d{2}$/.test(endValue) && endValue > startValue
+        ? { counselorId, date, startTime: startValue, endTime: endValue } : undefined,
       status: isNoShow ? 'No-show' : labelFor(statusName),
       schoolYear: String((this.global as any).syear || this.global.constSY || this.global.sy || ''),
       notes: String(field(row, 'concernDescription') || '')
@@ -471,7 +477,7 @@ export class CounselLinkApi {
    * Allowed for BOTH 'Pending' AND 'Approved' appointments (REQ 1B — rescheduling after counselor approval).
    * A live failure surfaces as a friendly error; it is never silently swallowed.
    */
-  reschedule(p: StudentProfile, id: number, req: RescheduleRequest, expectedPendingProposalId: number | null = null): Observable<Appointment> {
+  reschedule(p: StudentProfile, id: number, req: RescheduleRequest): Observable<Appointment> {
     return this.studentAppointments(p).pipe(switchMap(all => {
       const old = all.filter(a => a.id === id)[0];
       if (!old || (old.status !== 'Pending' && old.status !== 'Approved')) {
@@ -480,10 +486,10 @@ export class CounselLinkApi {
       const body = {
         actorRole: 'Student',
         actorID: p.idNumber,
+        expectedPendingProposalId: req.expectedPendingProposalId == null ? null : req.expectedPendingProposalId,
         newStart: req.date + 'T' + req.startTime + ':00',
         newEnd: req.date + 'T' + req.endTime + ':00',
-        rescheduleNote: 'Proposed by student for ' + req.date + ' ' + req.startTime + '.',
-        expectedPendingProposalId
+        rescheduleNote: 'Proposed by student for ' + req.date + ' ' + req.startTime + '.'
       };
       return this.send('post', 'appointments/' + id + '/reschedule-v2/proposals', body).pipe(
         switchMap(() => this.studentAppointments(p).pipe(map(list => {
@@ -537,25 +543,28 @@ export class CounselLinkApi {
     }));
   }
 
-  /** Accept only the counselor-initiated schedule the student reviewed. */
-  counselorConfirm(p: StudentProfile, appointment: Appointment): Observable<Appointment> {
-    return this.studentConfirm(p, appointment);
+  /**
+   * Accept the stored counselor-initiated schedule through the student-confirm DTO.
+   */
+  acceptCounselorInitiated(id: number, idNumber: string, expectedSchedule: ReviewedSchedule): Observable<void> {
+    return this.send('put', 'appointments/' + id + '/student-confirm', { idNumber, expectedSchedule }).pipe(
+      map(() => undefined as void)
+    );
   }
 
-  studentConfirm(p: StudentProfile, appointment: Appointment): Observable<Appointment> {
-    if (!appointment.counselorId || !appointment.date || !appointment.startTime || !appointment.endTime) {
-      return throwError(new Error('The reviewed schedule is incomplete. Refresh the appointment before accepting.'));
-    }
-    const id = appointment.id;
-    return this.send('put', 'appointments/' + id + '/student-confirm', {
-      idNumber: p.idNumber,
-      expectedSchedule: { counselorId: appointment.counselorId, date: appointment.date,
-        startTime: appointment.startTime + ':00', endTime: appointment.endTime + ':00' }
-    }).pipe(switchMap(() => this.studentAppointments(p).pipe(map(list => {
-      const found = list.find(row => row.id === id);
-      if (!found) { throw new Error('Appointment accepted, but could not be reloaded. Please check your history.'); }
-      return found;
-    }))));
+  /**
+   * PUT /api/appointments/{id}/student-confirm — body: StudentIdNumberDto { idNumber: string }.
+   * Called when a student confirms a counselor-approved appointment.
+   * Returns the updated appointment if re-fetch succeeds.
+   */
+  studentConfirm(p: StudentProfile, id: number, expectedSchedule: ReviewedSchedule): Observable<Appointment> {
+    return this.acceptCounselorInitiated(id, p.idNumber, expectedSchedule).pipe(
+      switchMap(() => this.studentAppointments(p).pipe(map(list => {
+        const found = list.filter(a => a.id === id)[0];
+        if (!found) { throw new Error('Appointment confirmed, but could not be loaded. Please check your history.'); }
+        return found;
+      })))
+    );
   }
 
   /** Read the active bidirectional proposal using the logged-in student ID.
@@ -576,21 +585,39 @@ export class CounselLinkApi {
     );
   }
 
-  /**
-   * PUT /api/appointments/{id}/accept-reschedule — body: StudentIdNumberDto { idNumber: string }.
-   * Called when a student accepts a counselor-proposed reschedule.
-   * Returns the updated appointment if re-fetch succeeds.
-   */
-  acceptReschedule(p: StudentProfile, id: number, proposalId: number): Observable<Appointment> {
-    if (!Number.isInteger(proposalId) || proposalId <= 0) { return throwError(new Error('Please review the active proposal again.')); }
-    return this.send('put', 'appointments/' + id + '/reschedule-v2/accept',
-      { actorRole: 'Student', actorID: p.idNumber, proposalId }).pipe(
-      switchMap(() => this.studentAppointments(p).pipe(map(list => {
-        const found = list.filter(a => a.id === id)[0];
-        if (!found) { throw new Error('Reschedule accepted, but appointment could not be reloaded. Please check your history.'); }
-        return found;
-      })))
-    );
+  decideProposal(id: number, idNumber: string, proposalId: number, decision: ProposalDecision): Observable<any> {
+    if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(proposalId) || proposalId <= 0 ||
+        ['accept', 'decline', 'withdraw'].indexOf(decision) < 0) {
+      return throwError(new Error('Review the active proposal again.'));
+    }
+    return this.send('put', 'appointments/' + id + '/reschedule-v2/' + decision,
+      { actorRole: 'Student', actorID: idNumber, proposalId }).pipe(map(result => {
+      const expected = { accept: 'Accepted', decline: 'Declined', withdraw: 'Withdrawn' }[decision];
+      if (!result || result.appointmentId !== id || result.proposalId !== proposalId || result.outcome !== expected) {
+        throw new Error('The proposal decision could not be verified.');
+      }
+      return result;
+    }));
+  }
+
+  proposalHistory(id: number | null, idNumber: string): Observable<any[]> {
+    if (!idNumber || !idNumber.trim()) {
+      return throwError(new Error('Student session is missing. Log in again.'));
+    }
+    const params = id === null ? { idNumber } : { appointmentId: id, idNumber };
+    return this.get('appointments/reschedule-history/permanent', params).pipe(map(history => {
+      // This endpoint returns a JSON array. A malformed or partial response
+      // cannot establish that an appointment has no history.
+      if (!Array.isArray(history) || history.some(row => {
+        const appointmentId = Number(row && (row.appointmentID || row.AppointmentID));
+        const historyId = Number(row && (row.rescheduleHistoryID || row.RescheduleHistoryID));
+        return !Number.isInteger(appointmentId) || appointmentId <= 0 ||
+          !Number.isInteger(historyId) || historyId <= 0 || (id !== null && appointmentId !== id);
+      })) {
+        throw new Error('Reschedule history could not be verified.');
+      }
+      return history;
+    }));
   }
 
   /**

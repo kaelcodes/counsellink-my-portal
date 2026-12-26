@@ -53,6 +53,15 @@ export interface TimeSlot {
   status: SlotStatus;
 }
 
+export interface ReviewedSchedule {
+  counselorId: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+}
+
+export type ProposalDecision = 'accept' | 'decline' | 'withdraw';
+
 export interface Appointment {
   id: number;
   studentId: string;
@@ -69,6 +78,7 @@ export interface Appointment {
   schoolYear: string;
   notes: string;
   /** Follow-up appointments are distinct from normal appointments and must use follow-up APIs. */
+  reviewedSchedule?: ReviewedSchedule;
   isFollowUp?: boolean;
   followUpId?: number;
   followUpReschedulePending?: boolean;
@@ -85,6 +95,7 @@ export interface BookingRequest {
 }
 
 export interface RescheduleRequest {
+  expectedPendingProposalId?: number | null;
   date: string;
   startTime: string;
   endTime: string;

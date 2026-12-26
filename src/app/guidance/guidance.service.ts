@@ -1,4 +1,5 @@
 import { Injectable } from '@angular/core';
+import { ReviewedSchedule, ProposalDecision } from './guidance.models';
 import { forkJoin, Observable, of, throwError } from 'rxjs';
 import { map, switchMap } from 'rxjs/operators';
 import { GlobalService } from '../global.service';
@@ -146,10 +147,10 @@ export class GuidanceService {
    * Allowed for BOTH 'Pending' AND 'Approved' appointments.
    * A live failure surfaces as an error — it is never silently replaced with mock success.
    */
-  reschedule(id: number, req: RescheduleRequest, expectedPendingProposalId: number | null = null): Observable<Appointment> {
+  reschedule(id: number, req: RescheduleRequest): Observable<Appointment> {
     return new Observable(obs => {
       this.getStudentProfile().subscribe(p => {
-        this.api.reschedule(p, id, req, expectedPendingProposalId).subscribe(a => { obs.next(a); obs.complete(); }, e => obs.error(e));
+        this.api.reschedule(p, id, req).subscribe(a => { obs.next(a); obs.complete(); }, e => obs.error(e));
       }, e => obs.error(e));
     });
   }
@@ -166,18 +167,28 @@ export class GuidanceService {
     return this.api.updateConcernDetails(id, concernTypeId, concernDescription);
   }
 
-  /** Notifications are server-owned; do not call the internal notification write endpoint. */
-  studentConfirm(appointment: Appointment): Observable<Appointment> {
-    return this.getStudentProfile().pipe(switchMap(p => this.api.studentConfirm(p, appointment)));
+  studentConfirm(id: number, schedule: ReviewedSchedule): Observable<Appointment> {
+    const actor = this.currentDecisionActor();
+    if (!actor) { return this.missingDecisionActor(); }
+    return this.getStudentProfile().pipe(switchMap(p =>
+      p.idNumber === actor && this.currentDecisionActor() === actor
+        ? this.api.studentConfirm(p, id, schedule) : this.missingDecisionActor()
+    ));
   }
 
-  /**
-   * Confirm a counselor-initiated Pending appointment via PUT /api/appointments/{id}/confirm.
-   */
-  confirmCounselorInitiated(appointment: Appointment): Observable<Appointment> {
-    return this.getStudentProfile().pipe(
-      switchMap(p => this.api.counselorConfirm(p, appointment))
-    );
+  confirmCounselorInitiated(id: number, schedule: ReviewedSchedule): Observable<void> {
+    const actor = this.currentDecisionActor();
+    return actor ? this.api.acceptCounselorInitiated(id, actor, schedule) : this.missingDecisionActor();
+  }
+
+  private currentDecisionActor(): string {
+    const id = String(this.global.requestid() || '').trim();
+    return /^[A-Z0-9]{7}$/i.test(id) ? id : '';
+  }
+
+  private missingDecisionActor(): Observable<never> {
+    return throwError(Object.assign(new Error('A valid student session is required. Sign in and review the appointment again.'),
+      { requestNotSent: true }));
   }
 
   /** Active V2 proposal for this student's own appointment, or null if absent. */
@@ -187,20 +198,13 @@ export class GuidanceService {
     );
   }
 
-  /**
-   * Accept a counselor-proposed reschedule.
-   * LIVE: PUT /api/appointments/{id}/accept-reschedule → body: { idNumber }.
-   * A live failure is never silently replaced with mock success.
-   */
-  acceptReschedule(id: number, proposalId: number): Observable<Appointment> {
-    return new Observable(obs => {
-      this.getStudentProfile().subscribe(p => {
-        this.api.acceptReschedule(p, id, proposalId).subscribe(
-          a => { obs.next(a); obs.complete(); },
-          e => obs.error(e)
-        );
-      }, e => obs.error(e));
-    });
+  decideProposal(id: number, proposalId: number, decision: ProposalDecision): Observable<any> {
+    const actor = this.currentDecisionActor();
+    return actor ? this.api.decideProposal(id, actor, proposalId, decision) : this.missingDecisionActor();
+  }
+
+  proposalHistory(id: number | null): Observable<any[]> {
+    return this.api.proposalHistory(id, String(this.global.requestid() || ''));
   }
 
   /**

@@ -1,3 +1,4 @@
+import { ProposalDecision } from '../guidance.models';
 import { Component, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
 import { Subject, Subscription, forkJoin } from 'rxjs';
 import { debounceTime, switchMap } from 'rxjs/operators';
@@ -27,6 +28,7 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
   status: AppointmentStatus | 'All' = 'All';
   search = '';
   activeTab: 'history' | 'followUp' = 'history';
+  showTransferProposals = false;
 
   loading = true;
   error = '';
@@ -42,7 +44,6 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
   private dialogRef: MatDialogRef<any> = null;
   mode: 'book' | 'reschedule' = 'book';
   editingConcernDetails = false;
-  private reviewedPendingProposalId: number | null = null;
   target: Appointment = null;
   form = { concernTypeId: '', date: '', notes: '' };
   minDate = '';
@@ -65,7 +66,35 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
   // For these, the appointment shows as "Waiting for counselor" — no Accept Reschedule button.
   rescheduledByStudentIds: Set<number> = new Set<number>();
   /** Server-owned proposal state; independent of the original appointment type. */
+  private expectedPendingProposalId: number | null = null;
+  private proposalSessionId = '';
+  proposalStateLoading = false;
+  proposalStateUnavailable = false;
+  counterproposal: any = null;
   pendingV2ByAppointment: { [appointmentId: number]: any } = {};
+  private proposalHistoryIds = new Set<number>();
+  proposalHistoryUnavailable = false;
+
+  hasProposalHistory(a: Appointment): boolean {
+    return !this.isFollowUp(a) && this.proposalHistoryIds.has(a.id);
+  }
+
+  private loadProposalHistory(requestNo: number): void {
+    this.proposalHistoryIds.clear();
+    this.proposalHistoryUnavailable = false;
+    if (this.activeTab !== 'history' || !this.items.some(a => !this.isFollowUp(a))) { return; }
+    const studentId = this.studentId;
+    this.guidance.proposalHistory(null).subscribe(
+      history => {
+        if (requestNo !== this.requestNo || studentId !== this.studentId) { return; }
+        this.proposalHistoryIds = new Set(history.map(row => Number(row.appointmentID || row.AppointmentID)));
+      },
+      () => {
+        if (requestNo !== this.requestNo || studentId !== this.studentId) { return; }
+        this.proposalHistoryUnavailable = true;
+      }
+    );
+  }
   studentV2Pending(a: Appointment): boolean {
     const p = a && this.pendingV2ByAppointment[a.id];
     return !!p && p.origin === 'Student';
@@ -80,24 +109,35 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
     if (!p) { return ''; }
     const start = String(p.proposedStartDateTime || '');
     const end = String(p.proposedEndDateTime || '');
-    return start.substring(0, 10) + ' ' + start.substring(11, 16) + '–' + end.substring(11, 16);
+    return this.proposalInterval(start, end);
   }
   private loadV2Proposals(requestNo: number): void {
     const targets = this.items.filter(a => !this.isFollowUp(a) &&
       (a.status === 'Pending' || a.status === 'Approved'));
     this.pendingV2ByAppointment = {};
+    this.proposalStateLoading = !!targets.length;
+    this.proposalStateUnavailable = false;
     if (!targets.length) { return; }
     forkJoin(targets.map(a => this.guidance.getPendingRescheduleV2(a.id))).subscribe(
       results => {
         if (requestNo !== this.requestNo) { return; }
         const pending: { [id: number]: any } = {};
         results.forEach((p, index) => {
-          if (p && p.proposalStatus === 'Pending') { pending[targets[index].id] = p; }
+          if (!p) { return; }
+          if (p.proposalStatus === 'Pending' && Number.isInteger(Number(p.rescheduleHistoryID)) &&
+              Number(p.rescheduleHistoryID) > 0) {
+            pending[targets[index].id] = p;
+          } else {
+            this.proposalStateUnavailable = true;
+          }
         });
         this.pendingV2ByAppointment = pending;
+        this.proposalStateLoading = false;
       },
       e => {
         if (requestNo !== this.requestNo) { return; }
+        this.proposalStateLoading = false;
+        this.proposalStateUnavailable = true;
         this.actionError = 'Could not load reschedule proposals. Please retry before responding.';
         console.error('V2 proposal lookup failed:', e);
       }
@@ -112,6 +152,7 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
   activeDraft: AppointmentDraft | null = null;
   draftSaving = false;
   draftError = '';
+  private draftRequestNo = 0;
   /** Snapshot used to warn before discarding edits to an existing draft. */
   private draftEditSnapshot = '';
   /** True when the form dialog is open in draft-edit mode. */
@@ -163,6 +204,7 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
         if (no !== this.requestNo) { return; }
         this.items = r.items;
         this.loadV2Proposals(no);
+        this.loadProposalHistory(no);
         this.total = r.total;
         this.loading = false;
         if (this.firstLoad) { this.firstLoad = false; Swal.close(); }
@@ -206,6 +248,7 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
 
   setTab(tab: 'history' | 'followUp') {
     if (this.activeTab === tab) { return; }
+    this.showTransferProposals = false;
     this.activeTab = tab;
     this.pageIndex = 0;
     this.load();
@@ -234,16 +277,6 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
     return (a.counselingTypeName || '').trim().toLowerCase() === 'counselor initiated';
   }
 
-  /** CSS class for the appointment-origin badge; unknown types retain the neutral style. */
-  appointmentTypeClass(a: Appointment): string {
-    if (!a || this.isFollowUp(a)) { return ''; }
-    const type = (a.counselingTypeName || '').trim().toLowerCase();
-    if (type === 'student initiated') { return 'type-student-initiated'; }
-    if (type === 'counselor initiated') { return 'type-counselor-initiated'; }
-    if (type === 'walk-in' || type === 'walk in') { return 'type-walk-in'; }
-    return '';
-  }
-
   // ----------------------------------------------------------- booking dialog
 
   openBook(tpl: TemplateRef<any>) {
@@ -259,14 +292,20 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
       this.actionError = 'This appointment is already closed and cannot be rescheduled.';
       return;
     }
+    if (!this.isFollowUp(a) && (this.proposalStateLoading || this.proposalStateUnavailable)) {
+      this.actionError = 'Refresh to verify the current proposal before rescheduling.';
+      return;
+    }
+    const proposal = this.pendingV2ByAppointment[a.id];
+    if (proposal && !this.counselorV2Pending(a)) { return; }
+    this.counterproposal = proposal || null;
+    this.expectedPendingProposalId = proposal ? Number(proposal.rescheduleHistoryID) : null;
+    this.proposalSessionId = this.studentId;
     this.target = a;
     this.activeDraft = null;   // ensure normal reschedule mode
     this.mode = 'reschedule';
     this.resetForm();
-    // The cumulative API reserves ordinary concern edits for counselors; drafts remain editable.
-    this.editingConcernDetails = false;
-    const pending = this.pendingV2ByAppointment[a.id];
-    this.reviewedPendingProposalId = pending ? Number(pending.rescheduleHistoryID || pending.RescheduleHistoryID) : null;
+    this.editingConcernDetails = !proposal && !this.isCounselorInitiated(a) && !this.isFollowUp(a);
     this.followUpRescheduleNote = '';
     if (this.editingConcernDetails) {
       this.form.concernTypeId = a.concernTypeId || (this.concernTypes.find(t => t.name === a.concernTypeName) || { id: '' }).id;
@@ -281,11 +320,16 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
   // ---------------------------------------------------------------- drafts
 
   private loadDrafts() {
-    const sid = this.studentId;
+    const requestNo = ++this.draftRequestNo;
+    const sid = this.studentId.trim();
     if (!sid) { return; }
     this.draftSvc.getDrafts(sid).subscribe(
-      d => { this.drafts = d; },
-      () => { /* non-fatal: drafts section stays empty */ }
+      d => {
+        if (requestNo === this.draftRequestNo && this.studentId.trim() === sid) {
+          this.drafts = d;
+        }
+      },
+      () => { /* non-fatal: keep the last verified draft list */ }
     );
   }
 
@@ -470,18 +514,13 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
       return;
     }
 
-    const draftCounselorName = (this.counselor && this.counselor.name) || this.activeDraft.counselorName || 'your counselor';
-    const draftDateLabel = this.confirmationDate(mergedDate);
-    const draftTimeLabel = this.guidance.formatTime(this.selected.startTime) + ' - ' + this.guidance.formatTime(this.selected.endTime);
-    const draftConcernName = concernName || this.activeDraft.concernTypeName || 'Not specified';
     Swal({
-      title: 'Are you sure you want to send this appointment request?',
-      text: 'Counselor: ' + draftCounselorName + '. Date: ' + draftDateLabel + '. Time: ' + draftTimeLabel +
-        '. Concern: ' + draftConcernName + '. This request will be sent to the guidance counselor for review.',
+      title: 'Send appointment request?',
+      html: 'This will send your counseling request to the guidance counselor for review.',
       type: 'question',
       showCancelButton: true,
-      confirmButtonText: 'Yes, send request',
-      cancelButtonText: 'Go back'
+      confirmButtonText: 'Yes, send it',
+      cancelButtonText: 'Not yet'
     }).then(result => {
       if (!result.value) { return; }
       this.draftSaving = true;
@@ -591,15 +630,13 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
     if (!this.activeDraft) { return; }
     const draftId = this.activeDraft.id;
     const sid = this.studentId;
-    const draftSummary = (this.activeDraft.concernTypeName || 'Appointment draft') + ' · ' +
-      (this.activeDraft.date ? this.confirmationDate(this.activeDraft.date) : 'No date selected') + ' · ' + this.draftTime(this.activeDraft);
     Swal({
-      title: 'Are you sure you want to delete this saved draft?',
-      text: draftSummary + '. This action cannot be undone.',
+      title: 'Delete this draft?',
+      text: 'The draft will be permanently removed. This cannot be undone.',
       type: 'warning',
       showCancelButton: true,
-      confirmButtonText: 'Yes, delete draft',
-      cancelButtonText: 'Keep draft'
+      confirmButtonText: 'Delete draft',
+      cancelButtonText: 'Keep it'
     }).then(result => {
       if (!result.value) { return; }
       this.draftSvc.deleteDraft(draftId, sid).subscribe(() => {
@@ -613,15 +650,13 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
 
   deleteDraftFromList(draft: AppointmentDraft) {
     const sid = this.studentId;
-    const draftSummary = (draft.concernTypeName || 'Appointment draft') + ' · ' +
-      (draft.date ? this.confirmationDate(draft.date) : 'No date selected') + ' · ' + this.draftTime(draft);
     Swal({
-      title: 'Are you sure you want to delete this saved draft?',
-      text: draftSummary + '. This action cannot be undone.',
+      title: 'Delete this draft?',
+      text: 'The draft will be permanently removed.',
       type: 'warning',
       showCancelButton: true,
-      confirmButtonText: 'Yes, delete draft',
-      cancelButtonText: 'Keep draft'
+      confirmButtonText: 'Delete',
+      cancelButtonText: 'Cancel'
     }).then(result => {
       if (!result.value) { return; }
       this.draftSvc.deleteDraft(draft.id, sid).subscribe(() => { this.loadDrafts(); });
@@ -642,7 +677,7 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
 
   /** Review the exact schedule being accepted before invoking the existing action. */
   openAcceptance(a: Appointment, tpl: TemplateRef<any>, reschedule: boolean): void {
-    if (this.actionLoading || !a) { return; }
+    if (this.actionLoading || this.proposalStateLoading || this.proposalStateUnavailable || !a) { return; }
     const proposal = reschedule ? this.pendingV2ByAppointment[a.id] : null;
     if (reschedule && !this.counselorV2Pending(a)) { return; }
     if (!reschedule && (!this.isCounselorInitiated(a) || a.status !== 'Pending' || this.hasV2Pending(a))) { return; }
@@ -650,6 +685,8 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
       this.showExpiredAppointment(a);
       return;
     }
+    const reviewed = reschedule ? null : { ...a };
+    const sessionId = this.studentId.trim();
     const start = proposal ? String(proposal.proposedStartDateTime || '') : '';
     const end = proposal ? String(proposal.proposedEndDateTime || '') : '';
     const data = {
@@ -658,22 +695,41 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
       time: reschedule
         ? this.guidance.formatTime(start.substring(11, 16)) + ' - ' + this.guidance.formatTime(end.substring(11, 16))
         : this.time(a),
-      notes: a.notes
+      notes: a.notes,
+      proposalReason: proposal && String(proposal.rescheduleNote || '').trim() !== String(a.notes || '').trim()
+        ? proposal.rescheduleNote : '',
+      original: proposal ? this.proposalInterval(proposal.originalStartDateTime, proposal.originalEndDateTime) : ''
     };
     const ref = this.dialog.open(tpl, { width: '560px', maxWidth: '95vw', disableClose: true, data });
     ref.afterClosed().subscribe(accepted => {
       if (accepted !== true || this.actionLoading) { return; }
       if (reschedule) {
+        if (sessionId !== this.studentId.trim()) { return; }
         const current = this.pendingV2ByAppointment[a.id];
-        if (!current || Number(current.rescheduleHistoryID || current.RescheduleHistoryID) !== Number(proposal.rescheduleHistoryID || proposal.RescheduleHistoryID) ||
-            String(current.proposedStartDateTime || '') !== start ||
+        if (!current || current.rescheduleHistoryID !== proposal.rescheduleHistoryID || String(current.proposedStartDateTime || '') !== start ||
             String(current.proposedEndDateTime || '') !== end || !this.counselorV2Pending(a)) {
           this.actionError = 'The proposed schedule has changed. Please review it again.';
           return;
         }
-        this.acceptReschedule(a, Number(proposal.rescheduleHistoryID || proposal.RescheduleHistoryID));
-      } else if (!this.hasV2Pending(a)) {
-        this.confirmCounselorInitiated(a);
+        this.submitProposalDecision(a, Number(proposal.rescheduleHistoryID), 'accept');
+      } else {
+        if (sessionId !== this.studentId.trim()) {
+          this.actionError = 'Your student session changed. Reopen the appointment and try again.';
+          return;
+        }
+        const current = this.items.find(item => item.id === reviewed.id);
+        if (this.loading || this.error || !current || current.status !== reviewed.status ||
+            current.date !== reviewed.date || current.startTime !== reviewed.startTime ||
+            current.endTime !== reviewed.endTime || current.counselorId !== reviewed.counselorId ||
+            current.counselingTypeName !== reviewed.counselingTypeName || current.isFollowUp !== reviewed.isFollowUp ||
+            current.studentId !== reviewed.studentId || current.notes !== reviewed.notes ||
+            current.concernTypeId !== reviewed.concernTypeId || current.concernTypeName !== reviewed.concernTypeName ||
+            JSON.stringify(current.reviewedSchedule) !== JSON.stringify(reviewed.reviewedSchedule) || this.hasV2Pending(current)) {
+          this.actionError = 'The appointment changed. Please review the current details before accepting.';
+          if (!this.loading) { this.load(); }
+          return;
+        }
+        this.confirmCounselorInitiated(current);
       }
     });
   }
@@ -682,7 +738,8 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
   private appointmentTimeHasPassed(a: Appointment): boolean {
     if (!a || !/^\d{4}-\d{2}-\d{2}$/.test(a.date || '') ||
         !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(a.endTime || '')) { return false; }
-    const end = Date.parse(a.date + 'T' + a.endTime + ':00+08:00');
+    const endTime = a.reviewedSchedule ? a.reviewedSchedule.endTime : a.endTime + ':00';
+    const end = Date.parse(a.date + 'T' + endTime + '+08:00');
     return Number.isFinite(end) && Date.now() >= end;
   }
 
@@ -698,32 +755,54 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
     });
   }
 
-  /** Accept a counselor-initiated Pending appointment using the API's counselor confirm route. */
+  /** Accept the stored schedule of a counselor-initiated Pending appointment. */
   confirmCounselorInitiated(a: Appointment) {
-    if (this.actionLoading || !this.isCounselorInitiated(a) || a.status !== 'Pending') { return; }
+    if (this.actionLoading || this.loading || this.error || this.proposalStateLoading || this.proposalStateUnavailable ||
+        !a || this.isFollowUp(a) || this.hasV2Pending(a) ||
+        !this.isCounselorInitiated(a) || a.status !== 'Pending') { return; }
     if (this.appointmentTimeHasPassed(a)) {
       this.showExpiredAppointment(a);
+      return;
+    }
+    const sessionId = this.studentId.trim();
+    if (!sessionId) {
+      this.actionError = 'A valid student session is required to accept an appointment.';
+      return;
+    }
+    if ((a.studentId || '').toLowerCase() !== sessionId.toLowerCase()) {
+      this.actionError = 'This appointment does not match your current student session.';
+      return;
+    }
+    if (!a.reviewedSchedule) {
+      this.actionError = 'This appointment does not have a valid stored schedule.';
       return;
     }
     this.actionLoading = true;
     this.actionError = '';
     this.notice = '';
-    this.guidance.confirmCounselorInitiated(a).subscribe(
-      (updated: Appointment) => {
+    this.guidance.confirmCounselorInitiated(a.id, a.reviewedSchedule).subscribe(
+      () => {
         this.actionLoading = false;
-        const idx = this.items.findIndex(x => x.id === updated.id);
-        if (idx >= 0) { this.items[idx] = updated; }
+        if (this.studentId.trim() !== sessionId) { return; }
         this.notice = 'Counselor-initiated appointment accepted.';
         this.load();
       },
       e => {
         this.actionLoading = false;
+        if (this.studentId.trim() !== sessionId) { return; }
         if (e && e.status === 400 && (this.appointmentTimeHasPassed(a) ||
             /\b(?:past|elapsed|expired|already passed|has passed|have passed)\b/i.test(e.message || ''))) {
           this.showExpiredAppointment(a);
           return;
         }
-        this.actionError = (e && e.message) ? e.message : 'Could not accept the appointment.';
+        if (e && e.requestNotSent) {
+          this.actionError = e.message;
+          return;
+        }
+        this.actionError = e && e.status >= 400 && e.status < 500 && e.message
+          ? e.message
+          : 'The acceptance result could not be verified. Check the refreshed appointment before trying again.';
+        this.load();
       }
     );
   }
@@ -734,11 +813,11 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
     // Student-initiated appointments become confirmed as soon as the counselor approves them.
     // Somewhere along the way, this became more than just code. — Karl ✦
     if (this.actionLoading || this.confirmedIds.has(a.id) ||
-        !this.isCounselorInitiated(a) || a.status !== 'Approved') { return; }
+        !this.isCounselorInitiated(a) || a.status !== 'Approved' || !a.reviewedSchedule) { return; }
     this.actionLoading = true;
     this.actionError = '';
     this.notice = '';
-    this.guidance.studentConfirm(a).subscribe(
+    this.guidance.studentConfirm(a.id, a.reviewedSchedule).subscribe(
       (updated: Appointment) => {
         this.actionLoading = false;
         // Track this ID so the Confirm button is hidden even though the backend status
@@ -758,26 +837,78 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
     );
   }
 
-  /** Accept a counselor-proposed reschedule: PUT /api/appointments/{id}/accept-reschedule. */
-  acceptReschedule(a: Appointment, proposalId: number) {
-    if (this.actionLoading) { return; }
-    this.actionLoading = true;
-    this.actionError = '';
-    if (!this.counselorV2Pending(a)) {
-      this.actionLoading = false;
-      this.actionError = 'No counselor proposal is awaiting your response.';
+  proposalInterval(start: string, end: string): string {
+    if (!start || !end) { return '—'; }
+    return start.slice(0, 10) + ' · ' + this.guidance.formatTime(start.slice(11, 16)) +
+      ' – ' + this.guidance.formatTime(end.slice(11, 16));
+  }
+
+  openProposalDecision(a: Appointment, dialog: TemplateRef<any>, decision: 'decline' | 'withdraw'): void {
+    const proposal = this.pendingV2ByAppointment[a.id];
+    if (!proposal || this.actionLoading || (decision === 'decline' ? !this.counselorV2Pending(a) : !this.studentV2Pending(a))) { return; }
+    const id = Number(proposal.rescheduleHistoryID);
+    const sessionId = this.studentId;
+    const token = this.globalSvc.getSession();
+    if (!sessionId || !token) { return; }
+    const data = {
+      title: decision === 'decline' ? 'Decline proposal' : 'Withdraw proposal',
+      original: this.proposalInterval(proposal.originalStartDateTime, proposal.originalEndDateTime),
+      replacement: this.proposalInterval(proposal.proposedStartDateTime, proposal.proposedEndDateTime)
+    };
+    this.dialog.open(dialog, { width: '560px', maxWidth: '95vw', disableClose: true, data })
+      .afterClosed().subscribe(ok => {
+        if (ok === true && this.studentId === sessionId && this.globalSvc.getSession() === token) {
+          this.submitProposalDecision(a, id, decision);
+        }
+      });
+  }
+
+  private submitProposalDecision(a: Appointment, proposalId: number, decision: ProposalDecision): void {
+    if (this.actionLoading || this.loading || this.error || this.proposalStateLoading || this.proposalStateUnavailable || !proposalId) { return; }
+    const proposal = this.pendingV2ByAppointment[a.id];
+    if (!proposal || Number(proposal.rescheduleHistoryID) !== proposalId ||
+        (decision === 'withdraw' ? !this.studentV2Pending(a) : !this.counselorV2Pending(a))) {
+      this.actionError = 'The proposal changed. Refresh and review it again.';
+      this.load();
       return;
     }
-    this.guidance.acceptReschedule(a.id, proposalId).subscribe(
-      () => {
+    this.actionLoading = true;
+    this.actionError = '';
+    const token = this.globalSvc.getSession();
+    this.guidance.decideProposal(a.id, proposalId, decision).subscribe(
+      result => {
         this.actionLoading = false;
+        if (this.globalSvc.getSession() !== token) { return; }
+        this.notice = result.message;
         this.load();
       },
       e => {
         this.actionLoading = false;
-        this.actionError = (e && e.message) ? e.message : 'Could not accept the reschedule.';
+        if (this.globalSvc.getSession() !== token) { return; }
+        this.actionError = e && e.status >= 400 && e.status < 500 && e.message
+          ? e.message : 'The proposal result could not be verified. Check the refreshed appointment before trying again.';
+        this.load();
       }
     );
+  }
+
+  openProposalHistory(a: Appointment, dialog: TemplateRef<any>): void {
+    if (this.actionLoading || !this.hasProposalHistory(a)) { return; }
+    const studentId = this.studentId;
+    this.guidance.proposalHistory(a.id).subscribe(rows => {
+      if (studentId !== this.studentId) { return; }
+      if (!rows.length) { this.proposalHistoryIds.delete(a.id); }
+      const history = rows.map(r => ({
+        original: this.proposalInterval(r.originalStartDateTime || r.OriginalStartDateTime, r.originalEndDateTime || r.OriginalEndDateTime),
+        replacement: this.proposalInterval(r.proposedStartDateTime || r.ProposedStartDateTime, r.proposedEndDateTime || r.ProposedEndDateTime),
+        status: r.effectiveProposalStatus || r.EffectiveProposalStatus || r.proposalStatus || r.ProposalStatus
+      }));
+      this.dialog.open(dialog, { width: '560px', maxWidth: '95vw', data: history });
+    }, error => {
+      if (studentId === this.studentId) {
+        this.actionError = error.message || 'Proposal history could not be loaded.';
+      }
+    });
   }
 
   /** Open the cancel-confirmation dialog for an appointment (Cancel = delete). */
@@ -840,33 +971,6 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
   private openDialog(tpl: TemplateRef<any>, width = '480px') {
     this.dialogRef = this.dialog.open(tpl, { width, maxWidth: '95vw', disableClose: true });
     this.dialogRef.afterClosed().subscribe(() => this.dialogRef = null);
-  }
-
-  /** Close the booking/reschedule form; ask first when entered details would be discarded. */
-  cancelForm() {
-    if (this.saving || this.draftSaving) { return; }
-    const hasUnsavedDetails = !!(
-      this.form.concernTypeId || this.form.date || (this.form.notes && this.form.notes.trim()) ||
-      this.selected || (this.followUpRescheduleNote && this.followUpRescheduleNote.trim())
-    );
-    if (!hasUnsavedDetails) {
-      this.closeForm();
-      return;
-    }
-
-    const isFollowUp = this.mode === 'reschedule' && this.isFollowUp(this.target);
-    Swal({
-      title: 'Are you sure you want to discard these details?',
-      text: isFollowUp
-        ? 'Your selected follow-up date, time, and note will be lost. No reschedule request will be sent.'
-        : 'Your entered appointment or reschedule details will be lost. No request will be sent.',
-      type: 'warning',
-      showCancelButton: true,
-      confirmButtonText: 'Yes, discard',
-      cancelButtonText: 'Keep editing'
-    }).then(result => {
-      if (result.value) { this.closeForm(); }
-    });
   }
 
   closeForm() {
@@ -949,7 +1053,6 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
     return !!this.selected && !!this.form.date && !this.saving;
   }
 
-  /** Ask for a final review before sending any appointment or reschedule request. */
   submit() {
     if (!this.canSubmit) { return; }
     if (this.mode === 'reschedule' && this.target &&
@@ -957,73 +1060,9 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
       this.formError = 'This appointment is already closed and cannot be rescheduled.';
       return;
     }
-
-    const slot = this.selected;
-    const dateLabel = this.confirmationDate(this.form.date);
-    const timeLabel = this.guidance.formatTime(slot.startTime) + ' - ' + this.guidance.formatTime(slot.endTime);
-    const counselorName = this.isFollowUp(this.target)
-      ? (this.target.counselorName || 'your counselor')
-      : ((this.counselor && this.counselor.name) || (this.target && this.target.counselorName) || 'your counselor');
-    let title = '';
-    let text = '';
-    let confirmButtonText = '';
-
-    if (this.mode === 'book') {
-      const concernName = (this.concernTypes.find(c => c.id === this.form.concernTypeId) || { name: 'Not specified' }).name;
-      title = 'Are you sure you want to send this appointment request?';
-      text = 'Counselor: ' + counselorName + '. Date: ' + dateLabel + '. Time: ' + timeLabel +
-        '. Concern: ' + concernName + '. Your request will be sent for counselor review; it is not confirmed yet.';
-      confirmButtonText = 'Send appointment request';
-    } else if (this.isFollowUp(this.target)) {
-      title = 'Are you sure you want to request this follow-up reschedule?';
-      text = 'New date: ' + dateLabel + '. New time: ' + timeLabel +
-        '. This request will be sent to ' + counselorName + ' for approval.' +
-        (this.followUpRescheduleNote.trim() ? ' Note: ' + this.followUpRescheduleNote.trim() : '');
-      confirmButtonText = 'Send reschedule request';
-    } else if (this.editingConcernDetails) {
-      const concernName = (this.concernTypes.find(c => c.id === this.form.concernTypeId) || { name: 'Not specified' }).name;
-      title = 'Are you sure you want to submit these appointment changes?';
-      text = 'Updated concern: ' + concernName + '. Proposed date: ' + dateLabel +
-        '. Proposed time: ' + timeLabel + '. Your changes will be sent to your counselor for review.';
-      confirmButtonText = 'Submit changes';
-    } else {
-      title = 'Are you sure you want to request this reschedule?';
-      text = 'New date: ' + dateLabel + '. New time: ' + timeLabel +
-        '. Your current appointment will remain unchanged until the counselor confirms the request.';
-      confirmButtonText = 'Send reschedule request';
-    }
-
-    // Lock the form while the confirmation card is open to prevent duplicate submissions.
+    const s = this.selected;
     this.saving = true;
     this.formError = '';
-    Swal({
-      title,
-      text,
-      type: 'question',
-      showCancelButton: true,
-      confirmButtonText,
-      cancelButtonText: 'Go back'
-    }).then(result => {
-      if (!result.value) {
-        this.saving = false;
-        return;
-      }
-      this.submitConfirmed(slot);
-    });
-  }
-
-  /** Format a date-only value without allowing timezone conversion to shift the day. */
-  private confirmationDate(value: string): string {
-    const date = this.parseDateInput(value);
-    return date ? date.toLocaleDateString() : (value || 'Not selected');
-  }
-
-  /** Execute the already-confirmed booking or reschedule request. */
-  private submitConfirmed(s: TimeSlot) {
-    if (!s) {
-      this.saving = false;
-      return;
-    }
 
     if (this.mode === 'book') {
       const req: BookingRequest = {
@@ -1072,7 +1111,16 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
         return;
       }
       const appointmentId = this.target.id;
-      const submitReschedule = () => this.guidance.reschedule(appointmentId, req, this.reviewedPendingProposalId).subscribe(
+      const currentProposal = this.pendingV2ByAppointment[appointmentId];
+      const currentId = currentProposal ? Number(currentProposal.rescheduleHistoryID) : null;
+      if (this.proposalStateLoading || this.proposalStateUnavailable || this.studentId !== this.proposalSessionId ||
+          currentId !== this.expectedPendingProposalId) {
+        this.saving = false;
+        this.formError = 'The appointment or proposal changed. Review the current details before rescheduling.';
+        this.load();
+        return;
+      }
+      const submitReschedule = () => this.guidance.reschedule(appointmentId, { ...req, expectedPendingProposalId: this.expectedPendingProposalId }).subscribe(
         (updated: Appointment) => {
           this.saving = false;
           if (this.dialogRef) { this.dialogRef.close(); }
@@ -1086,10 +1134,12 @@ export class AppointmentHistoryComponent implements OnInit, OnDestroy {
         },
         e => {
           this.saving = false;
+          this.load();
           if (this.handlePendingRescheduleConflict(e)) {
             this.formError = '';
           } else {
-            this.formError = (e && e.message) ? e.message : 'Something went wrong. Please try again.';
+            this.formError = e && e.status >= 400 && e.status < 500 && e.message
+              ? e.message : 'The proposal result could not be verified. Check the refreshed appointment before trying again.';
           }
         }
       );
